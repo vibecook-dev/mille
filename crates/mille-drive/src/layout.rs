@@ -12,7 +12,7 @@
 //!
 //! A host's own `staging_dir` holds `LOCK.mdrive` while the drive is open.
 
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -202,7 +202,7 @@ pub(crate) fn check_type(path: &Path, meta: &fs::Metadata, directory: bool) -> R
 /// directory flush through std. Files are synchronized on both platforms.
 pub(crate) fn sync_directory(path: &Path) -> Result<()> {
     #[cfg(unix)]
-    File::open(path)
+    fs::File::open(path)
         .and_then(|file| file.sync_all())
         .map_err(io_err(path))?;
     #[cfg(not(unix))]
