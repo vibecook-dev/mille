@@ -25,8 +25,8 @@ use crate::doc::{DocState, DriveDoc, ImportFailure, VersionRecord, HIDDEN, KEPT}
 use crate::error::{io_err, DriveError, DriveErrorCode, Result};
 use crate::export::ExportDescriptor;
 use crate::layout::{
-    now_ms, remove_file_force, remove_tree, set_readonly, sweep, sweep_prefixed, temp_name,
-    write_atomic, Layout, FORMAT, STAGING_LOCK, TEMP_PREFIX,
+    check_entry, now_ms, remove_file_force, remove_tree, set_readonly, sweep, sweep_prefixed,
+    sync_directory, temp_name, write_atomic, Layout, FORMAT, STAGING_LOCK, TEMP_PREFIX,
 };
 use crate::lock::DriveLock;
 use crate::store::{GcReport, ObjectRef, ObjectStore, PutMode, PutOutcome};
@@ -275,6 +275,7 @@ pub struct Drive {
     listeners: Mutex<BTreeMap<u64, ChangeListener>>,
     next_listener: AtomicU64,
     export_root: PathBuf,
+    managed: bool,
     /// A host's own staging folder's lock (`DriveOptions::staging_dir`).
     _staging_lock: Option<DriveLock>,
     // Last, so it is released after everything else is dropped.
@@ -548,6 +549,93 @@ impl Drive {
         };
         sweep(&layout).map_err(io_err(&layout.root))?;
         let doc = load_doc(&layout)?;
+        Self::from_parts(layout, options, lock, staging_lock, doc, false)
+    }
+
+    /// Provision an exclusive private drive under an existing, trusted
+    /// parent. Never adopt an existing directory. Persist an initial snapshot
+    /// even when no versions have been added, so an empty drive reopens.
+    pub fn create(root: &Path, options: DriveOptions) -> Result<Self> {
+        Self::managed_options(root, &options)?;
+        fs::create_dir(root).map_err(io_err(root))?;
+        let layout = Layout::new(root, None);
+        let lock = DriveLock::acquire(&layout.lock)?;
+        for dir in [&layout.objects, &layout.built, &layout.staging] {
+            fs::create_dir(dir).map_err(io_err(dir))?;
+        }
+        let doc = DriveDoc::new();
+        write_atomic(&layout.doc, &doc.export_snapshot()?).map_err(io_err(&layout.doc))?;
+        write_meta(&layout, &options.device)?;
+        sync_directory(root)?;
+        if let Some(parent) = root.parent() {
+            sync_directory(parent)?;
+        }
+        Self::from_parts(layout, options, lock, None, doc, true)
+    }
+
+    /// Non-creating attachment. No staging sweep, metadata rewrite, probe,
+    /// or missing-snapshot fallback. The caller owns orphan recovery and
+    /// fences the volume and parent path for the lifetime of this drive.
+    pub fn open_existing(root: &Path, options: DriveOptions) -> Result<Self> {
+        Self::managed_options(root, &options)?;
+        let layout = Layout::new(root, None);
+        check_entry(root, true)?;
+        check_entry(&layout.lock, false)?;
+        let lock = DriveLock::existing(&layout.lock)?;
+        for dir in [&layout.objects, &layout.built, &layout.staging] {
+            check_entry(dir, true)?;
+        }
+        lock.check_held(&layout.lock)?;
+        Self::check_meta(&layout, &options.device)?;
+        let doc = Self::existing_doc(&layout)?;
+        Self::from_parts(layout, options, lock, None, doc, true)
+    }
+
+    fn managed_options(root: &Path, options: &DriveOptions) -> Result<()> {
+        options.validate()?;
+        if !root.is_absolute() || options.staging_dir.is_some() {
+            return Err(DriveError::invalid(
+                "managed drives require an absolute root and internal staging",
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_meta(layout: &Layout, device: &str) -> Result<()> {
+        check_entry(&layout.meta, false)?;
+        let meta: DriveMeta =
+            serde_json::from_slice(&fs::read(&layout.meta).map_err(io_err(&layout.meta))?)
+                .map_err(|err| DriveError::format(err.to_string()).with_path(&layout.meta))?;
+        if meta.format != FORMAT || meta.device != device {
+            return Err(
+                DriveError::format("drive format or device mismatch").with_path(&layout.meta)
+            );
+        }
+        Ok(())
+    }
+
+    fn check_managed_lock(&self) -> Result<()> {
+        if self.managed {
+            check_entry(&self.layout.root, true)?;
+            self._lock.check_held(&self.layout.lock)?;
+        }
+        Ok(())
+    }
+
+    fn existing_doc(layout: &Layout) -> Result<DriveDoc> {
+        check_entry(&layout.doc, false)?;
+        let bytes = fs::read(&layout.doc).map_err(io_err(&layout.doc))?;
+        DriveDoc::load(&bytes).map_err(|err| err.with_path(&layout.doc))
+    }
+
+    fn from_parts(
+        layout: Layout,
+        options: DriveOptions,
+        lock: DriveLock,
+        staging_lock: Option<DriveLock>,
+        doc: DriveDoc,
+        managed: bool,
+    ) -> Result<Self> {
         let built = &layout.built;
         let export_root = fs::canonicalize(built).map_err(io_err(built))?;
         let store = ObjectStore::new(layout.clone(), options.max_object_bytes);
@@ -561,6 +649,7 @@ impl Drive {
             listeners: Mutex::new(BTreeMap::new()),
             next_listener: AtomicU64::new(0),
             export_root,
+            managed,
             _staging_lock: staging_lock,
             _lock: lock,
         })
@@ -604,10 +693,39 @@ impl Drive {
         mode: PutMode,
         expect: Option<&Blake3>,
     ) -> Result<PutOutcome> {
+        if self.managed {
+            if mode == PutMode::Link {
+                return Err(DriveError::invalid("managed drives cannot link a source"));
+            }
+            return self.put_verified_file(src, expect, None);
+        }
         self.store.put_file(src, mode, expect)
     }
 
+    /// Ingest a detached payload, checking both the optional expectations
+    /// and any existing object. Never trusts presence alone or links a source.
+    pub fn put_verified_file(
+        &self,
+        src: &Path,
+        expect: Option<&Blake3>,
+        bytes: Option<u64>,
+    ) -> Result<PutOutcome> {
+        self.check_managed_lock()?;
+        self.store.put_verified_file(src, expect, bytes)
+    }
+
+    /// Re-hash and length-check the held representation, returning no path
+    /// on a genuine cache miss. The host must pin the object across use.
+    pub fn verified_object_path(&self, digest: &Blake3, bytes: u64) -> Result<Option<PathBuf>> {
+        self.check_managed_lock()?;
+        self.store.verified_object_path(digest, bytes)
+    }
+
     pub fn put_bytes(&self, data: &[u8]) -> Result<PutOutcome> {
+        if self.managed {
+            self.check_managed_lock()?;
+            return self.store.put_verified_bytes(data);
+        }
         self.store.put_bytes(data)
     }
 
@@ -616,13 +734,45 @@ impl Drive {
         self.store.verify(digest)
     }
 
+    /// Collect single-link objects on a managed, object-only drive.
+    /// Hosts must exclude concurrent publication, GC, and path handoffs.
+    /// The document mutex prevents a first version commit during this scan.
+    pub fn gc_unlinked(&self, dry_run: bool) -> Result<GcReport> {
+        let doc = self.doc.lock();
+        if !self.managed || !doc.oplog_vv().is_empty() {
+            return Err(DriveError::invalid(
+                "link collection requires a managed drive with an empty document",
+            ));
+        }
+        self.check_managed_lock()?;
+        Self::check_meta(&self.layout, &self.options.device)?;
+        if !Self::existing_doc(&self.layout)?.oplog_vv().is_empty() {
+            return Err(DriveError::mismatch("drive document changed"));
+        }
+        self.store.gc_unlinked(dry_run)
+    }
+
     /// Remove every object nothing holds: not the hold policy, not a version
     /// built under `built/`, not a version in `options.keep`.
     pub fn gc(&self, options: &GcOptions) -> Result<GcReport> {
         let items = self.catalog();
         let mut retained = retained_by_policy(&items, &self.options.hold);
+        if self.managed {
+            self.check_managed_lock()?;
+            Self::check_meta(&self.layout, &self.options.device)?;
+            check_entry(&self.layout.objects, true)?;
+            check_entry(&self.layout.built, true)?;
+            for key in &options.keep {
+                let view = find_version(&items, &key.item, &key.version)?;
+                if view.quarantined {
+                    return Err(quarantined(&key.item, &key.version));
+                }
+                version_objects(view, true, &mut retained);
+            }
+        }
         let built = self.built_versions()?;
-        for key in built.iter().chain(&options.keep) {
+        let legacy_keep = options.keep.iter().filter(|_| !self.managed);
+        for key in built.iter().chain(legacy_keep) {
             let item = items.get(&key.item);
             if let Some(version) = item.and_then(|item| item.version(&key.version)) {
                 version_objects(version, false, &mut retained);
@@ -989,7 +1139,15 @@ impl Drive {
     pub(crate) fn persist(&self, doc: &DriveDoc) -> Result<()> {
         let bytes = doc.export_snapshot()?;
         let path = &self.layout.doc;
-        write_atomic(path, &bytes).map_err(io_err(path))
+        if self.managed {
+            self.check_managed_lock()?;
+            check_entry(path, false)?;
+        }
+        write_atomic(path, &bytes).map_err(io_err(path))?;
+        if self.managed {
+            sync_directory(&self.layout.root)?;
+        }
+        Ok(())
     }
 
     /// Persist `doc`. When that fails, put back what is on disk, so a change
@@ -1000,7 +1158,12 @@ impl Drive {
         let Err(err) = self.persist(doc) else {
             return Ok(());
         };
-        if let Ok(fresh) = load_doc(&self.layout) {
+        let reload = if self.managed {
+            Self::existing_doc(&self.layout)
+        } else {
+            load_doc(&self.layout)
+        };
+        if let Ok(fresh) = reload {
             *doc = fresh;
         }
         Err(err)
@@ -1059,7 +1222,12 @@ impl Drive {
             Err(ImportFailure::Panicked) => {
                 // The document may be inconsistent after a panic inside it:
                 // start again from what is on disk.
-                if let Ok(fresh) = load_doc(&self.layout) {
+                let reload = if self.managed {
+                    Self::existing_doc(&self.layout)
+                } else {
+                    load_doc(&self.layout)
+                };
+                if let Ok(fresh) = reload {
                     *doc = fresh;
                 }
                 return Err(DriveError::format(

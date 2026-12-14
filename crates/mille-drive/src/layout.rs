@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::digest::{object_relpath, Blake3};
+use crate::error::{io_err, DriveError, Result};
 
 /// The on-disk format `drive.json` records. A reader refuses a newer one.
 pub(crate) const FORMAT: u32 = 1;
@@ -175,19 +176,60 @@ fn clear_readonly_tree(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Managed roots and shards must be real directories. A Windows junction is
+/// a reparse point even where the file type is reported as a directory.
+pub(crate) fn check_entry(path: &Path, directory: bool) -> Result<fs::Metadata> {
+    let meta = fs::symlink_metadata(path).map_err(io_err(path))?;
+    check_type(path, &meta, directory)?;
+    Ok(meta)
+}
+
+pub(crate) fn check_type(path: &Path, meta: &fs::Metadata, directory: bool) -> Result<()> {
+    #[cfg(windows)]
+    let reparse = {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
+    };
+    #[cfg(not(windows))]
+    let reparse = false;
+    if reparse || (directory && !meta.is_dir()) || (!directory && !meta.is_file()) {
+        return Err(DriveError::invalid("unexpected drive entry type").with_path(path));
+    }
+    Ok(())
+}
+
+/// Make a namespace change durable on Unix. Windows has no equivalent
+/// directory flush through std. Files are synchronized on both platforms.
+pub(crate) fn sync_directory(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    File::open(path)
+        .and_then(|file| file.sync_all())
+        .map_err(io_err(path))?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 /// Replace `path` with `bytes` atomically: write a sibling, flush it to disk,
-/// rename it over. One writer per root (the LOCK), so the sibling's fixed name
-/// cannot collide.
+/// rename it over. The new temporary must not alias an existing file.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".tmp");
-    let tmp = path.with_file_name(name);
-    {
-        let mut file = File::create(&tmp)?;
+    // Never truncate a leftover name (it could be a link). A failed
+    // replacement only owns the new temporary it just created.
+    let tmp = path.with_file_name(temp_name("snapshot"));
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&tmp)?;
+    let result = (|| {
         file.write_all(bytes)?;
         file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = remove_file_force(&tmp);
     }
-    fs::rename(tmp, path)
+    result
 }
 
 /// Remove what a crash left: `staging/mdrive-*`, `objects/mdrive-*` (the

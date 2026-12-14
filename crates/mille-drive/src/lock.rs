@@ -25,14 +25,47 @@ fn busy(path: &Path) -> DriveError {
 }
 
 impl DriveLock {
-    #[cfg(unix)]
     pub(crate) fn acquire(path: &Path) -> Result<Self> {
-        use std::os::unix::io::AsRawFd;
+        Self::open(path, true)
+    }
+
+    pub(crate) fn existing(path: &Path) -> Result<Self> {
+        Self::open(path, false)
+    }
+
+    /// A mounted path may be reused after a detach. A lock on the old
+    /// inode grants no rights to a different repository at the same path.
+    pub(crate) fn check_held(&self, path: &Path) -> Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let held = self
+                ._file
+                .metadata()
+                .map_err(|err| DriveError::io(err, path))?;
+            let current = crate::layout::check_entry(path, false)?;
+            if (held.dev(), held.ino()) != (current.dev(), current.ino()) || held.nlink() != 1 {
+                return Err(DriveError::mismatch("drive lock changed").with_path(path));
+            }
+        }
+        // No sharing on Windows prevents replacing the open lock. Check
+        // the live handle as well as the owner's volume fence.
+        #[cfg(not(unix))]
+        self._file
+            .metadata()
+            .map_err(|err| DriveError::io(err, path))?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn open(path: &Path, create: bool) -> Result<Self> {
+        use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
 
         let file = OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .create(create)
             .truncate(false)
             .open(path)
             .map_err(|err| DriveError::io(err, path))?;
@@ -50,14 +83,14 @@ impl DriveLock {
     }
 
     #[cfg(windows)]
-    pub(crate) fn acquire(path: &Path) -> Result<Self> {
+    fn open(path: &Path, create: bool) -> Result<Self> {
         use std::os::windows::fs::OpenOptionsExt;
 
         // ERROR_SHARING_VIOLATION (32) / ERROR_LOCK_VIOLATION (33).
         match OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
+            .create(create)
             .truncate(false)
             .share_mode(0)
             .open(path)
@@ -69,11 +102,11 @@ impl DriveLock {
     }
 
     #[cfg(not(any(unix, windows)))]
-    pub(crate) fn acquire(path: &Path) -> Result<Self> {
+    fn open(path: &Path, create: bool) -> Result<Self> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
+            .create(create)
             .truncate(false)
             .open(path)
             .map_err(|err| DriveError::io(err, path))?;
