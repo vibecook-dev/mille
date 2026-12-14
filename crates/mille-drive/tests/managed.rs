@@ -53,6 +53,22 @@ fn attach_is_non_creating_and_never_sweeps_or_changes_identity() {
     assert_eq!(fs::read(root.join("drive.loro")).unwrap(), b"invalid");
 }
 
+#[cfg(any(unix, windows))]
+#[test]
+fn a_managed_lock_cannot_have_another_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("drive");
+    drop(Drive::create(&root, options()).unwrap());
+    let alias = dir.path().join("alias");
+    fs::hard_link(root.join("LOCK"), &alias).unwrap();
+    assert_eq!(
+        Drive::open_existing(&root, options()).err().unwrap().code(),
+        DriveErrorCode::Mismatch
+    );
+    fs::remove_file(alias).unwrap();
+    drop(Drive::open_existing(&root, options()).unwrap());
+}
+
 #[test]
 fn strict_copy_checks_limits_lengths_hashes_and_detaches() {
     let dir = tempfile::tempdir().unwrap();
@@ -200,6 +216,35 @@ fn link_gc_requires_managed_empty_document_and_preserves_active_views() {
         })
         .is_err());
     assert!(drive.has(&live.blake3));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_junction_cannot_redirect_a_put_lookup_or_sweep() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("store");
+    let drive = Drive::create(&root, options()).unwrap();
+    let source = dir.path().join("source");
+    fs::write(&source, b"abc").unwrap();
+    let digest = Blake3::of(b"abc");
+    let shard = format!(r"store\objects\{}", &digest.to_hex()[..2]);
+    let outside = dir.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    // mklink /J needs neither Administrator rights nor Developer Mode.
+    let junction = std::process::Command::new("cmd.exe")
+        .current_dir(dir.path())
+        .args(["/D", "/C", "mklink", "/J", &shard, "outside"])
+        .output()
+        .unwrap();
+    assert!(junction.status.success(), "{junction:?}");
+    assert_eq!(
+        fs::canonicalize(dir.path().join(&shard)).unwrap(),
+        fs::canonicalize(&outside).unwrap()
+    );
+    assert!(drive.verified_object_path(&digest, 3).is_err());
+    assert!(drive.put_verified_file(&source, None, None).is_err());
+    assert!(drive.gc_unlinked(false).is_err());
+    assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
 }
 
 #[cfg(unix)]

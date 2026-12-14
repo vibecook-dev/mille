@@ -240,16 +240,7 @@ fn single_link(file: &File) -> io::Result<bool> {
 
 #[cfg(windows)]
 fn single_link(file: &File) -> io::Result<bool> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-    };
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: file owns this handle and info is valid for the whole call.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(info.nNumberOfLinks == 1)
+    Ok(crate::layout::file_info(file)?.nNumberOfLinks == 1)
 }
 
 #[cfg(not(any(unix, windows)))]

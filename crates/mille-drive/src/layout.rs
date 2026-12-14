@@ -176,6 +176,24 @@ fn clear_readonly_tree(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The lock and collector need the identity and link count of the open
+/// file. Stable Rust does not expose these fields on Windows.
+#[cfg(windows)]
+pub(crate) fn file_info(
+    file: &fs::File,
+) -> io::Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: file owns this handle and info is valid for the whole call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info)
+}
+
 /// Managed roots and shards must be real directories. A Windows junction is
 /// a reparse point even where the file type is reported as a directory.
 pub(crate) fn check_entry(path: &Path, directory: bool) -> Result<fs::Metadata> {
