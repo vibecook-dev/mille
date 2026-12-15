@@ -35,6 +35,10 @@ thiserror.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# Query statx on managed Linux mounts, even when musl omits its wrapper.
+[target.'cfg(target_os = "linux")'.dependencies]
+linux-raw-sys = { version = "0.12.1", default-features = false, features = ["general", "std"] }
+
 # Stable Rust does not expose NTFS hard-link counts in Metadata.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }

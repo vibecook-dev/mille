@@ -21,6 +21,7 @@ mod doc;
 mod drive;
 mod error;
 mod export;
+mod identity;
 mod layout;
 mod lock;
 mod store;

@@ -24,6 +24,7 @@ use crate::digest::Blake3;
 use crate::doc::{DocState, DriveDoc, ImportFailure, VersionRecord, HIDDEN, KEPT};
 use crate::error::{io_err, DriveError, DriveErrorCode, Result};
 use crate::export::ExportDescriptor;
+use crate::identity::{open_entry, Identity, Namespace, Stamp};
 use crate::layout::{
     check_entry, now_ms, remove_file_force, remove_tree, set_readonly, sweep, sweep_prefixed,
     sync_directory, temp_name, write_atomic, Layout, FORMAT, STAGING_LOCK, TEMP_PREFIX,
@@ -602,10 +603,8 @@ impl Drive {
     }
 
     fn check_meta(layout: &Layout, device: &str) -> Result<()> {
-        check_entry(&layout.meta, false)?;
-        let meta: DriveMeta =
-            serde_json::from_slice(&fs::read(&layout.meta).map_err(io_err(&layout.meta))?)
-                .map_err(|err| DriveError::format(err.to_string()).with_path(&layout.meta))?;
+        let meta: DriveMeta = serde_json::from_slice(&Self::read_control(layout, &layout.meta)?)
+            .map_err(|err| DriveError::format(err.to_string()).with_path(&layout.meta))?;
         if meta.format != FORMAT || meta.device != device {
             return Err(
                 DriveError::format("drive format or device mismatch").with_path(&layout.meta)
@@ -616,15 +615,25 @@ impl Drive {
 
     fn check_managed_lock(&self) -> Result<()> {
         if self.managed {
-            check_entry(&self.layout.root, true)?;
+            self.store.check_namespace()?;
             self._lock.check_held(&self.layout.lock)?;
         }
         Ok(())
     }
 
+    fn read_control(layout: &Layout, path: &Path) -> Result<Vec<u8>> {
+        use std::io::Read;
+        let mut file = open_entry(path, false, true)?;
+        let stamp = Stamp::of(&file, path)?;
+        Identity::directory(&layout.root)?.same_volume(stamp.identity, path)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(io_err(path))?;
+        stamp.confirm(&file, path)?;
+        Ok(bytes)
+    }
+
     fn existing_doc(layout: &Layout) -> Result<DriveDoc> {
-        check_entry(&layout.doc, false)?;
-        let bytes = fs::read(&layout.doc).map_err(io_err(&layout.doc))?;
+        let bytes = Self::read_control(layout, &layout.doc)?;
         DriveDoc::load(&bytes).map_err(|err| err.with_path(&layout.doc))
     }
 
@@ -638,7 +647,11 @@ impl Drive {
     ) -> Result<Self> {
         let built = &layout.built;
         let export_root = fs::canonicalize(built).map_err(io_err(built))?;
-        let store = ObjectStore::new(layout.clone(), options.max_object_bytes);
+        let mut store = ObjectStore::new(layout.clone(), options.max_object_bytes);
+        if managed {
+            store.pin(Namespace::capture(&layout)?);
+            lock.check_held(&layout.lock)?;
+        }
         Ok(Drive {
             layout,
             options,
@@ -672,12 +685,12 @@ impl Drive {
     // ── objects (DR-L2, DR-L3, DR-L5) ────────────────────────────────────
 
     pub fn has(&self, digest: &Blake3) -> bool {
-        self.store.has(digest)
+        self.check_managed_lock().is_ok() && self.store.has(digest)
     }
 
     /// The held object's path, or `None` when this drive does not hold it.
     pub fn object_path(&self, digest: &Blake3) -> Option<PathBuf> {
-        if self.store.has(digest) {
+        if self.has(digest) {
             Some(self.store.object_path(digest))
         } else {
             None
@@ -731,6 +744,7 @@ impl Drive {
 
     /// Re-hash a held object. `ENOENT` when it is not held.
     pub fn verify(&self, digest: &Blake3) -> Result<bool> {
+        self.check_managed_lock()?;
         self.store.verify(digest)
     }
 
@@ -744,35 +758,19 @@ impl Drive {
                 "link collection requires a managed drive with an empty document",
             ));
         }
-        self.check_managed_lock()?;
-        Self::check_meta(&self.layout, &self.options.device)?;
-        if !Self::existing_doc(&self.layout)?.oplog_vv().is_empty() {
-            return Err(DriveError::mismatch("drive document changed"));
-        }
-        self.store.gc_unlinked(dry_run)
+        self.collect_managed(&doc, &[], dry_run)
     }
 
     /// Remove every object nothing holds: not the hold policy, not a version
     /// built under `built/`, not a version in `options.keep`.
     pub fn gc(&self, options: &GcOptions) -> Result<GcReport> {
+        if self.managed {
+            return self.collect_managed(&self.doc.lock(), &options.keep, options.dry_run);
+        }
         let items = self.catalog();
         let mut retained = retained_by_policy(&items, &self.options.hold);
-        if self.managed {
-            self.check_managed_lock()?;
-            Self::check_meta(&self.layout, &self.options.device)?;
-            check_entry(&self.layout.objects, true)?;
-            check_entry(&self.layout.built, true)?;
-            for key in &options.keep {
-                let view = find_version(&items, &key.item, &key.version)?;
-                if view.quarantined {
-                    return Err(quarantined(&key.item, &key.version));
-                }
-                version_objects(view, true, &mut retained);
-            }
-        }
         let built = self.built_versions()?;
-        let legacy_keep = options.keep.iter().filter(|_| !self.managed);
-        for key in built.iter().chain(legacy_keep) {
+        for key in built.iter().chain(&options.keep) {
             let item = items.get(&key.item);
             if let Some(version) = item.and_then(|item| item.version(&key.version)) {
                 version_objects(version, false, &mut retained);
@@ -780,6 +778,60 @@ impl Drive {
         }
         let retained: BTreeSet<Blake3> = retained.into_keys().collect();
         self.store.gc(&retained, options.dry_run)
+    }
+
+    /// The UI catalog tolerates incomplete sync. A collection plan cannot:
+    /// every referenced manifest and attachment has to be accounted for.
+    fn collect_managed(
+        &self,
+        doc: &DriveDoc,
+        keep: &[VersionKey],
+        dry_run: bool,
+    ) -> Result<GcReport> {
+        self.check_managed_lock()?;
+        let _build = self.build_gate.lock();
+        let state = doc.collection_state()?;
+        let items = catalog(&state, |_| true);
+        let versions: Vec<_> = items.values().flat_map(|entry| &entry.versions).collect();
+        if versions.len() != state.versions.len()
+            || versions.iter().any(|v| v.quarantined)
+            || versions.iter().map(|v| v.attachments.len()).sum::<usize>()
+                != state.attachments.len()
+            || state.kept.keys().any(|item| !is_valid_item_id(item))
+        {
+            return Err(DriveError::mismatch("incomplete managed catalog"));
+        }
+        for (item, id) in &state.current {
+            find_version(&items, item, id)?;
+        }
+        let mut retained = retained_by_policy(&items, &self.options.hold);
+        let built = self.built_versions()?;
+        for key in built.iter().chain(keep) {
+            let version = find_version(&items, &key.item, &key.version)?;
+            version_objects(version, true, &mut retained);
+        }
+        self.store.gc_managed(&retained, dry_run, || {
+            self.check_managed_lock()?;
+            Self::check_meta(&self.layout, &self.options.device)?;
+            let on_disk = Self::existing_doc(&self.layout)?;
+            if on_disk.oplog_vv() != doc.oplog_vv()
+                || on_disk.collection_state()? != state
+                || self.built_versions()? != built
+            {
+                return Err(DriveError::mismatch("drive document or builds changed"));
+            }
+            let staging = &self.layout.staging;
+            if fs::read_dir(staging)
+                .map_err(io_err(staging))?
+                .next()
+                .transpose()
+                .map_err(io_err(staging))?
+                .is_some()
+            {
+                return Err(DriveError::mismatch("unresolved staging entry").with_path(staging));
+            }
+            Ok(())
+        })
     }
 
     // ── the document (DR-L9: items are generic trees) ────────────────────
@@ -1109,21 +1161,30 @@ impl Drive {
         let built = &self.layout.built;
         let items = match fs::read_dir(built) {
             Ok(items) => items,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(out),
+            Err(err) if !self.managed && err.kind() == io::ErrorKind::NotFound => return Ok(out),
             Err(err) => return Err(DriveError::io(err, built)),
         };
         for item in items {
             let item = item.map_err(io_err(built))?;
             let item_name = item.file_name().to_string_lossy().into_owned();
             let item_path = item.path();
-            if !is_valid_item_id(&item_name) || !item_path.is_dir() {
+            if self.managed {
+                check_item_id(&item_name)?;
+                Identity::directory(built)?
+                    .same_volume(Identity::directory(&item_path)?, &item_path)?;
+            } else if !is_valid_item_id(&item_name) || !item_path.is_dir() {
                 continue;
             }
             let versions = fs::read_dir(&item_path).map_err(io_err(&item_path))?;
             for version in versions {
                 let version = version.map_err(io_err(&item_path))?;
                 let name = version.file_name().to_string_lossy().into_owned();
-                if is_valid_version_id(&name) && version.path().is_dir() {
+                if self.managed {
+                    check_version_id(&name)?;
+                    Identity::directory(built)?
+                        .same_volume(Identity::directory(&version.path())?, &version.path())?;
+                }
+                if self.managed || (is_valid_version_id(&name) && version.path().is_dir()) {
                     let item = item_name.clone();
                     out.push(VersionKey {
                         item,
@@ -1132,6 +1193,7 @@ impl Drive {
                 }
             }
         }
+        out.sort();
         Ok(out)
     }
 

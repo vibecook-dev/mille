@@ -202,3 +202,12 @@ has a hard link, and serialize collection against all other activity. Do not
 use ordinary catalog GC for external references. Never reconstruct links by
 copying when restoring this kind of repository. Reported bytes are payload
 lengths, not measured changes in available disk space.
+
+Managed collection checks the full inventory before removing files, including
+the contents of linked objects. An unknown shard or filename, a staging file,
+a changed directory, or a missing retained payload stops collection. Resolve
+interrupted work with the owning application before retrying. Managed drives
+on Linux require mount IDs from `statx` to detect nested bind mounts. Windows
+collection requires handle-based deletion with `FileDispositionInfoEx`. An I/O
+failure during deletion may leave a partially completed sweep. Recheck the
+drive and run a fresh preview before retrying.

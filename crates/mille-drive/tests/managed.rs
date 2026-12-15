@@ -289,3 +289,145 @@ fn a_lock_on_a_disconnected_root_cannot_collect_a_new_drive_at_the_same_path() {
     assert!(old.put_bytes(b"other").is_err());
     assert!(new.has(&object.blake3));
 }
+
+#[test]
+fn an_unknown_shard_misfiled_object_or_wrong_type_aborts_before_the_first_delete() {
+    for fault in ["shard", "misfiled", "directory", "staging", "build"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("store");
+        let drive = Drive::create(&root, options()).unwrap();
+        let candidate = drive.put_bytes(b"orphan").unwrap().object;
+        let digest = Blake3::of(b"unclassified").to_hex();
+        let objects = drive.objects_root();
+        let shard = objects.join(&digest[..2]);
+        fs::create_dir_all(&shard).unwrap();
+        match fault {
+            "shard" => fs::write(objects.join("unexpected"), b"private").unwrap(),
+            "misfiled" => {
+                let other = if digest.starts_with("ff") { "00" } else { "ff" };
+                fs::create_dir_all(objects.join(other)).unwrap();
+                fs::write(objects.join(other).join(&digest), b"unclassified").unwrap();
+            }
+            "directory" => fs::create_dir(shard.join(&digest)).unwrap(),
+            "staging" => fs::write(root.join("staging/mdrive-interrupted"), b"pending").unwrap(),
+            _ => fs::create_dir_all(root.join("built/demo").join(&digest)).unwrap(),
+        }
+        for dry_run in [true, false] {
+            assert!(drive.gc_unlinked(dry_run).is_err(), "{fault}");
+            assert!(
+                drive
+                    .gc(&GcOptions {
+                        dry_run,
+                        ..Default::default()
+                    })
+                    .is_err(),
+                "{fault}"
+            );
+            assert!(drive.has(&candidate.blake3));
+        }
+    }
+}
+
+#[test]
+fn a_new_folder_at_an_existing_path_is_not_an_empty_cache() {
+    for folder in ["objects", "staging", "built"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("store");
+        let drive = Drive::create(&root, options()).unwrap();
+        let held = drive.put_bytes(b"original").unwrap().object;
+        let path = drive.object_path(&held.blake3).unwrap();
+        let moved = dir.path().join("original");
+        fs::rename(root.join(folder), &moved).unwrap();
+        fs::create_dir(root.join(folder)).unwrap();
+        assert!(drive
+            .verified_object_path(&held.blake3, held.bytes)
+            .is_err());
+        assert!(drive.put_bytes(b"new").is_err());
+        assert!(drive.gc_unlinked(false).is_err());
+        assert_eq!(fs::read_dir(root.join(folder)).unwrap().count(), 0);
+        let saved = if folder == "objects" {
+            moved.join(path.strip_prefix(drive.objects_root()).unwrap())
+        } else {
+            path
+        };
+        assert_eq!(fs::read(saved).unwrap(), b"original");
+    }
+}
+
+#[test]
+#[allow(clippy::permissions_set_readonly_false)]
+fn corrupt_live_links_block_collection_of_unrelated_objects() {
+    let dir = tempfile::tempdir().unwrap();
+    let drive = Drive::create(&dir.path().join("drive"), options()).unwrap();
+    let candidate = drive.put_bytes(b"abandoned").unwrap().object;
+    let pinned = drive.put_bytes(b"kept").unwrap().object;
+    let view = dir.path().join("view");
+    fs::hard_link(drive.object_path(&pinned.blake3).unwrap(), &view).unwrap();
+    let mut perms = fs::metadata(&view).unwrap().permissions();
+    perms.set_readonly(false);
+    fs::set_permissions(&view, perms.clone()).unwrap();
+    fs::write(&view, b"oops").unwrap();
+    perms.set_readonly(true);
+    fs::set_permissions(&view, perms).unwrap();
+    assert!(drive.gc_unlinked(true).is_err());
+    assert!(drive.gc_unlinked(false).is_err());
+    assert!(drive.has(&candidate.blake3));
+    assert_eq!(fs::read(&view).unwrap(), b"oops");
+}
+
+#[test]
+fn a_missing_object_referenced_by_an_explicit_keep_aborts_collection() {
+    let dir = tempfile::tempdir().unwrap();
+    let drive = Drive::create(&dir.path().join("drive"), options()).unwrap();
+    let candidate = drive.put_bytes(b"abandoned").unwrap().object;
+    let pinned = drive.put_bytes(b"verified").unwrap().object;
+    let id = drive
+        .add_version(
+            "demo",
+            vec![FileEntry {
+                path: "index.html".into(),
+                blake3: pinned.blake3,
+                bytes: pinned.bytes,
+            }],
+            false,
+        )
+        .unwrap();
+    fs::rename(
+        drive.object_path(&pinned.blake3).unwrap(),
+        dir.path().join("missing"),
+    )
+    .unwrap();
+    let keep = vec![VersionKey {
+        item: "demo".into(),
+        version: id,
+    }];
+    assert!(drive
+        .gc(&GcOptions {
+            dry_run: false,
+            keep
+        })
+        .is_err());
+    assert!(drive.has(&candidate.blake3));
+}
+
+#[cfg(unix)]
+#[test]
+fn nested_links_at_an_object_or_builtin_item_are_not_traversed() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("drive");
+    let drive = Drive::create(&root, options()).unwrap();
+    let candidate = drive.put_bytes(b"abandoned").unwrap().object;
+    let file = drive.put_bytes(b"content").unwrap().object;
+    let original = drive.object_path(&file.blake3).unwrap();
+    let outside = dir.path().join("outside");
+    fs::rename(&original, &outside).unwrap();
+    symlink(&outside, &original).unwrap();
+    assert!(drive.gc_unlinked(false).is_err());
+    assert!(drive.has(&candidate.blake3));
+    assert_eq!(fs::read(&outside).unwrap(), b"content");
+    fs::remove_file(&original).unwrap();
+    symlink(dir.path(), root.join("built/item")).unwrap();
+    assert!(drive.gc(&GcOptions::default()).is_err());
+    assert!(drive.has(&candidate.blake3));
+}

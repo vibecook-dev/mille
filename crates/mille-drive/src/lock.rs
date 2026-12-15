@@ -120,6 +120,7 @@ impl DriveLock {
             .create(create)
             .truncate(false)
             .share_mode(0)
+            .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
         {
             Ok(file) => Ok(Self { _file: file }),
