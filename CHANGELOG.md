@@ -1,5 +1,17 @@
 # mille changelog
 
+## [0.3.7](https://github.com/vibecook-dev/mille/compare/v0.3.6...v0.3.7) (2026-12-15)
+
+
+### Features
+
+* **drive:** support managed repositories, verified file ingestion and link-aware collection ([#52](https://github.com/vibecook-dev/mille/issues/52)) ([bc129ba](https://github.com/vibecook-dev/mille/commit/bc129ba10b02182e78c77d6457a0d94225d67437))
+
+
+### Bug Fixes
+
+* **explorer:** enforce cache limits and restore saved snapshots ([#50](https://github.com/vibecook-dev/mille/issues/50)) ([0c15680](https://github.com/vibecook-dev/mille/commit/0c1568008dcd6e4f9b48ceb55a93bfde19b957af))
+
 ## [0.3.6](https://github.com/vibecook-dev/mille/compare/v0.3.5...v0.3.6) (2026-11-12)
 
 
