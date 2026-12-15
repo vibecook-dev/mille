@@ -90,6 +90,13 @@ fn parse_digest(hex: &str) -> Result<Blake3> {
     js(hex.parse::<Blake3>())
 }
 
+fn exact_bytes(n: f64) -> Result<u64> {
+    if n.is_finite() && n.fract() == 0.0 && (0.0..=9_007_199_254_740_991.0).contains(&n) {
+        return Ok(n as u64);
+    }
+    Err(invalid("bytes must be a nonnegative safe integer"))
+}
+
 fn path_text(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
@@ -176,8 +183,14 @@ impl DriveJs {
     /// `Drive`, in this process or another, holds it.
     #[napi(constructor, catch_unwind)]
     pub fn new(options: DriveOptionsJs) -> Result<Self> {
+        let mode = options.open_mode.clone();
         let (root, options) = js(options.into_options())?;
-        let drive = js(Drive::open(&root, options))?;
+        let drive = js(match mode.as_deref() {
+            None => Drive::open(&root, options),
+            Some("create") => Drive::create(&root, options),
+            Some("existing") => Drive::open_existing(&root, options),
+            Some(_) => return Err(invalid("openMode must be create or existing")),
+        })?;
         Ok(Self {
             drive: RwLock::new(Some(Arc::new(drive))),
             subscriptions: Mutex::new(BTreeMap::new()),
@@ -233,6 +246,54 @@ impl DriveJs {
             let outcome = blocking(work).await?;
             to_json(&outcome)
         })
+    }
+
+    /// Copy once into private storage, verifying new and existing objects.
+    #[napi(js_name = "putVerifiedFile", catch_unwind)]
+    pub fn put_verified_file<'env>(
+        &self,
+        env: &'env Env,
+        src: String,
+        expect: Option<String>,
+        bytes: Option<f64>,
+    ) -> Result<PromiseRaw<'env, String>> {
+        let drive = self.drive()?;
+        let expect = expect.as_deref().map(parse_digest).transpose()?;
+        let bytes = bytes.map(exact_bytes).transpose()?;
+        env.spawn_future(async move {
+            let work = move || drive.put_verified_file(Path::new(&src), expect.as_ref(), bytes);
+            to_json(&blocking(work).await?)
+        })
+    }
+
+    /// A verified absolute object path, or null for a miss.
+    #[napi(js_name = "verifiedObjectPath", catch_unwind)]
+    pub fn verified_object_path<'env>(
+        &self,
+        env: &'env Env,
+        digest: String,
+        bytes: f64,
+    ) -> Result<PromiseRaw<'env, Option<String>>> {
+        let drive = self.drive()?;
+        let digest = parse_digest(&digest)?;
+        let bytes = exact_bytes(bytes)?;
+        env.spawn_future(async move {
+            let path = blocking(move || drive.verified_object_path(&digest, bytes)).await?;
+            Ok(path.as_deref().map(path_text))
+        })
+    }
+
+    /// Collect unlinked objects from a managed object-only drive.
+    #[napi(js_name = "gcUnlinked", catch_unwind)]
+    pub fn gc_unlinked<'env>(
+        &self,
+        env: &'env Env,
+        dry_run: bool,
+    ) -> Result<PromiseRaw<'env, String>> {
+        let drive = self.drive()?;
+        env.spawn_future(
+            async move { to_json(&blocking(move || drive.gc_unlinked(dry_run)).await?) },
+        )
     }
 
     /// Bring bytes in. Resolves to the JSON `PutOutcome`.

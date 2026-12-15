@@ -38,8 +38,15 @@ export interface DriveHoldPolicy {
 }
 
 export interface DriveOptions {
-  /** The drive's folder; created when missing. One open `Drive` per folder. */
+  /** The drive's folder. One open `Drive` per folder. */
   readonly root: string;
+  /**
+   * Omit for legacy open-or-create. Managed drives require an absolute root
+   * and internal staging. `create` exclusively provisions a new folder.
+   * `existing` checks the exact device and layout without making repairs,
+   * creating missing files, changing the device, or sweeping staging.
+   */
+  readonly openMode?: 'create' | 'existing';
   /** This desktop's name for itself, recorded on each version it makes. */
   readonly device: string;
   /** The export's label. Default `'Drive'`. */

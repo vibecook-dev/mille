@@ -8,7 +8,7 @@
 //! an object wins and every later one learns `Existed` (DR-L5). The gate is
 //! process-wide for this root, and the root's LOCK keeps other processes out.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -18,7 +18,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::digest::{Blake3, IO_CHUNK};
 use crate::error::{io_err, DriveError, DriveErrorCode, Result};
-use crate::layout::{remove_file_force, set_readonly, temp_name, Layout};
+use crate::identity::{open_entry, Identity, Namespace, Stamp};
+use crate::layout::{
+    check_entry, remove_file_force, set_readonly, sync_directory, temp_name, Layout,
+};
 
 /// How `put_file` brings a file in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +74,7 @@ pub(crate) struct ObjectStore {
     layout: Layout,
     max_object_bytes: u64,
     publish_gate: Mutex<()>,
+    namespace: Option<Namespace>,
 }
 
 /// A hard link's result: done, or refused by the volume (the caller may copy).
@@ -146,36 +150,161 @@ fn copy_hashing(src: &Path, dst: &Path, limit: u64) -> Result<(Blake3, u64)> {
     Ok((Blake3::from_hasher(&hasher), total))
 }
 
-/// The metadata of a regular file — never a symlink, which a hard link would
-/// copy as a link rather than follow.
-fn regular_file(path: &Path) -> Result<fs::Metadata> {
-    let meta = fs::symlink_metadata(path).map_err(io_err(path))?;
-    if !meta.is_file() {
-        let message = format!("{} is not a regular file", path.display());
-        return Err(DriveError::invalid(message).with_path(path));
+/// Open a regular file without following the final component. The caller
+/// owns and fences the parent directories. Check the opened handle too.
+fn checked_file(path: &Path) -> Result<File> {
+    let before = Stamp::at(path)?;
+    let file = open_entry(path, false, true)?;
+    if Stamp::of(&file, path)? != before {
+        return Err(DriveError::mismatch("file changed while opening").with_path(path));
     }
-    Ok(meta)
+    Ok(file)
 }
 
-/// Whether two stats name one file whose content has not visibly changed
-/// between them: the same device and inode, length and modification time. A
-/// path swapped for another file in between fails the inode check, however
-/// alike the two files' sizes and times are.
+/// Stream and check an exact declared length without growing a staging
+/// file past it. The last read detects a growing source.
+fn checked_stream(
+    input: &mut File,
+    path: &Path,
+    bytes: u64,
+    mut into: impl Write,
+    dst: &Path,
+) -> Result<Blake3> {
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; IO_CHUNK];
+    let mut remain = bytes;
+    while let Some(n) = read_chunk(input, &mut buf, path)? {
+        remain = remain
+            .checked_sub(n as u64)
+            .ok_or_else(|| DriveError::mismatch("file grew").with_path(path))?;
+        hasher.update(&buf[..n]);
+        into.write_all(&buf[..n]).map_err(io_err(dst))?;
+    }
+    if remain != 0 {
+        return Err(DriveError::mismatch("file shortened").with_path(path));
+    }
+    Ok(Blake3::from_hasher(&hasher))
+}
+
+/// Only positive proof of exactly one link permits collection. A drive
+/// object can have an external release link in a completely different tree.
 #[cfg(unix)]
-fn same_file(before: &fs::Metadata, after: &fs::Metadata) -> bool {
+fn single_link(file: &File) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
-
-    let same_inode = (before.dev(), before.ino()) == (after.dev(), after.ino());
-    let same_time = before.modified().ok() == after.modified().ok();
-    same_inode && same_time && before.len() == after.len()
+    Ok(file.metadata()?.nlink() == 1)
 }
 
-/// Without Unix's inode in std, and with NTFS caching times per directory
-/// entry (a second name's can lag), only the length compares here;
-/// `put_by_link` hashes the linked name again instead.
-#[cfg(not(unix))]
-fn same_file(before: &fs::Metadata, after: &fs::Metadata) -> bool {
-    before.len() == after.len()
+#[cfg(windows)]
+fn single_link(file: &File) -> io::Result<bool> {
+    Ok(crate::layout::file_info(file)?.nNumberOfLinks == 1)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn single_link(_file: &File) -> io::Result<bool> {
+    Ok(false)
+}
+
+#[cfg(not(windows))]
+fn collection_handle(path: &Path, _dry_run: bool) -> Result<File> {
+    checked_file(path)
+}
+
+#[cfg(windows)]
+fn collection_handle(path: &Path, dry_run: bool) -> Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+    };
+    if dry_run {
+        return checked_file(path);
+    }
+    // Deny other writes and renames through the link-count check and
+    // deletion. Use the already checked handle for disposition.
+    OpenOptions::new()
+        .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(io_err(path))
+}
+
+#[cfg(windows)]
+fn remove_single(file: &File, path: &Path, _shard: Identity) -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileDispositionInfoEx, SetFileInformationByHandle, FILE_DISPOSITION_FLAG_DELETE,
+        FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+        FILE_DISPOSITION_INFO_EX,
+    };
+    // A path-based chmod-and-retry could clear read-only protection on
+    // a new release link. Refuse on filesystems lacking this operation.
+    let info = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE
+            | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE
+            | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    };
+    // SAFETY: file holds a live handle with DELETE access. The structure
+    // is fully initialized and matches the disposition information class.
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfoEx,
+            std::ptr::from_ref(&info).cast(),
+            std::mem::size_of_val(&info) as u32,
+        )
+    } == 0
+    {
+        return Err(DriveError::io(io::Error::last_os_error(), path));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)] // stat fields differ between Darwin and Linux
+fn remove_single(file: &File, path: &Path, shard: Identity) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let parent = path.parent().expect("object shard");
+    let dir = open_entry(parent, true, false)?;
+    let name = std::ffi::CString::new(path.file_name().expect("object name").as_bytes())
+        .map_err(|_| DriveError::invalid("invalid object name"))?;
+    if Identity::of(&dir, parent)? != shard {
+        return Err(DriveError::mismatch("object shard changed").with_path(parent));
+    }
+    let mut out = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: live descriptor, single digest component and writable stat.
+    if unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            out.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(DriveError::io(io::Error::last_os_error(), path));
+    }
+    // SAFETY: fstatat initialized the structure.
+    let current = unsafe { out.assume_init() };
+    use std::os::unix::fs::MetadataExt;
+    let held = file.metadata().map_err(io_err(path))?;
+    if current.st_dev as u64 != held.dev()
+        || current.st_ino as u64 != held.ino()
+        || current.st_nlink != 1
+        || held.nlink() != 1
+    {
+        return Err(DriveError::mismatch("object changed before unlink").with_path(path));
+    }
+    // SAFETY: same pinned directory and digest. Host excludes other writers.
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+        return Err(DriveError::io(io::Error::last_os_error(), path));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn remove_single(_file: &File, path: &Path, _shard: Identity) -> Result<()> {
+    Err(DriveError::invalid("unsupported managed collector").with_path(path))
 }
 
 impl ObjectStore {
@@ -184,7 +313,32 @@ impl ObjectStore {
             layout,
             max_object_bytes,
             publish_gate: Mutex::new(()),
+            namespace: None,
         }
+    }
+
+    pub(crate) fn pin(&mut self, namespace: Namespace) {
+        self.namespace = Some(namespace);
+    }
+
+    pub(crate) fn check_namespace(&self) -> Result<()> {
+        if let Some(pinned) = self.namespace {
+            pinned.check(&self.layout)?;
+        }
+        Ok(())
+    }
+
+    fn check_volume(&self, id: Identity, path: &Path) -> Result<()> {
+        if let Some(pinned) = self.namespace {
+            pinned.check_volume(id, path)?;
+        }
+        Ok(())
+    }
+
+    fn shard(&self, path: &Path) -> Result<Identity> {
+        let id = Identity::directory(path)?;
+        self.check_volume(id, path)?;
+        Ok(id)
     }
 
     pub(crate) fn temp_path(&self, kind: &str) -> PathBuf {
@@ -196,10 +350,219 @@ impl ObjectStore {
     }
 
     pub(crate) fn has(&self, digest: &Blake3) -> bool {
+        if self.namespace.is_some() {
+            let path = self.object_path(digest);
+            return self.shard(path.parent().expect("object shard")).is_ok()
+                && Stamp::at(&path)
+                    .is_ok_and(|stamp| self.check_volume(stamp.identity, &path).is_ok());
+        }
         match fs::symlink_metadata(self.object_path(digest)) {
             Ok(meta) => meta.is_file(),
             Err(_) => false,
         }
+    }
+
+    /// Only absence of a shard or its object counts as a miss. The
+    /// repository itself must still be present even on a miss.
+    pub(crate) fn verified_object_path(
+        &self,
+        digest: &Blake3,
+        bytes: u64,
+    ) -> Result<Option<PathBuf>> {
+        let _gate = self.publish_gate.lock();
+        self.lookup(digest, bytes)
+    }
+
+    fn lookup(&self, digest: &Blake3, bytes: u64) -> Result<Option<PathBuf>> {
+        let path = self.object_path(digest);
+        if bytes > self.max_object_bytes {
+            return Err(too_big(&path, bytes, self.max_object_bytes));
+        }
+        self.check_namespace()?;
+        check_entry(&self.layout.root, true)?;
+        check_entry(&self.layout.objects, true)?;
+        let shard = path.parent().expect("object shard");
+        let shard_id = match self.shard(shard) {
+            Ok(id) => id,
+            Err(err) if err.code() == DriveErrorCode::NotFound => {
+                self.check_namespace()?;
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+        if let Err(err) = check_entry(&path, false) {
+            if err.code() != DriveErrorCode::NotFound {
+                return Err(err);
+            }
+            self.check_namespace()?;
+            if self.shard(shard)? != shard_id {
+                return Err(DriveError::mismatch("object shard changed").with_path(shard));
+            }
+            return Ok(None);
+        }
+        let mut file = checked_file(&path)?;
+        self.verify_handle(&mut file, &path, digest, bytes)?;
+        self.check_namespace()?;
+        if self.shard(shard)? != shard_id {
+            return Err(DriveError::mismatch("object shard changed").with_path(shard));
+        }
+        Ok(Some(path))
+    }
+
+    fn verify_handle(
+        &self,
+        file: &mut File,
+        path: &Path,
+        digest: &Blake3,
+        bytes: u64,
+    ) -> Result<Stamp> {
+        let before = Stamp::of(file, path)?;
+        self.check_volume(before.identity, path)?;
+        if bytes > self.max_object_bytes {
+            return Err(too_big(path, bytes, self.max_object_bytes));
+        }
+        if before.bytes != bytes || !before.readonly {
+            return Err(
+                DriveError::mismatch("object size differs or object is writable").with_path(path),
+            );
+        }
+        let actual = checked_stream(file, path, bytes, io::sink(), path)?;
+        check_expect(Some(digest), &actual, path)?;
+        before.confirm(file, path)?;
+        Ok(before)
+    }
+
+    /// Detach once into a new private inode, with no source links. Publish
+    /// without overwriting an existing name, even after a competing put.
+    pub(crate) fn put_verified_file(
+        &self,
+        src: &Path,
+        expect: Option<&Blake3>,
+        expected_bytes: Option<u64>,
+    ) -> Result<PutOutcome> {
+        let mut file = checked_file(src)?;
+        let before = Stamp::of(&file, src)?;
+        let bytes = before.bytes;
+        if bytes > self.max_object_bytes {
+            return Err(too_big(src, bytes, self.max_object_bytes));
+        }
+        if expected_bytes.is_some_and(|n| n != bytes) {
+            return Err(DriveError::mismatch("source size differs from manifest").with_path(src));
+        }
+        self.stage_verified(bytes, |output, tmp| {
+            let actual = checked_stream(&mut file, src, bytes, output, tmp)?;
+            check_expect(expect, &actual, src)?;
+            before.confirm(&file, src)?;
+            Ok(actual)
+        })
+    }
+
+    pub(crate) fn put_verified_bytes(&self, data: &[u8]) -> Result<PutOutcome> {
+        let bytes = data.len() as u64;
+        if bytes > self.max_object_bytes {
+            return Err(too_big(&self.layout.staging, bytes, self.max_object_bytes));
+        }
+        let digest = Blake3::of(data);
+        if self.verified_object_path(&digest, bytes)?.is_some() {
+            return Ok(PutOutcome {
+                object: ObjectRef {
+                    blake3: digest,
+                    bytes,
+                },
+                how: PutHow::Existed,
+            });
+        }
+        self.stage_verified(bytes, |output, tmp| {
+            output.write_all(data).map_err(io_err(tmp))?;
+            Ok(digest)
+        })
+    }
+
+    fn stage_verified(
+        &self,
+        bytes: u64,
+        write: impl FnOnce(&mut File, &Path) -> Result<Blake3>,
+    ) -> Result<PutOutcome> {
+        check_entry(&self.layout.root, true)?;
+        check_entry(&self.layout.staging, true)?;
+        self.check_namespace()?;
+        let tmp = self.temp_path("checked");
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(io_err(&tmp))?;
+        let staged = Identity::of(&file, &tmp)?;
+        self.check_volume(staged, &tmp)?;
+        let result = (|| {
+            let digest = write(&mut file, &tmp)?;
+            file.sync_all().map_err(io_err(&tmp))?;
+            drop(file);
+            // NTFS can apply the last write timestamp when the final
+            // writer closes. Compare the original handle ID across close.
+            let stamp = Stamp::at(&tmp)?;
+            if stamp.identity != staged || stamp.bytes != bytes {
+                return Err(DriveError::mismatch("staged object replaced").with_path(&tmp));
+            }
+            let object = ObjectRef {
+                blake3: digest,
+                bytes,
+            };
+            let _gate = self.publish_gate.lock();
+            if self.lookup(&digest, bytes)?.is_some() {
+                return Ok(PutOutcome {
+                    object,
+                    how: PutHow::Existed,
+                });
+            }
+            let path = self.object_path(&digest);
+            let shard = path.parent().expect("object shard");
+            match fs::create_dir(shard) {
+                Ok(()) => sync_directory(&self.layout.objects)?,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    check_entry(shard, true)?;
+                }
+                Err(e) => return Err(DriveError::io(e, shard)),
+            }
+            self.check_namespace()?;
+            self.shard(shard)?;
+            if stamp != Stamp::at(&tmp)? {
+                return Err(DriveError::mismatch("staged object changed").with_path(&tmp));
+            }
+            // Only the drive's own temporary is linked. Hard-link creation
+            // is atomic and cannot clobber a conflicting destination.
+            #[cfg(not(windows))]
+            set_readonly(&tmp).map_err(io_err(&tmp))?;
+            fs::hard_link(&tmp, &path).map_err(io_err(&path))?;
+            fs::remove_file(&tmp).map_err(io_err(&tmp))?;
+            // Windows disallows unlinking a read-only file. Apply the bit
+            // under the gate immediately after removing the staging name.
+            #[cfg(windows)]
+            set_readonly(&path).map_err(io_err(&path))?;
+            sync_directory(shard)?;
+            sync_directory(&self.layout.staging)?;
+            if self.lookup(&digest, bytes)?.is_none() {
+                return Err(DriveError::mismatch("published object disappeared").with_path(&path));
+            }
+            Ok(PutOutcome {
+                object,
+                how: PutHow::Copied,
+            })
+        })();
+        if !matches!(&result, Ok(outcome) if outcome.how == PutHow::Copied) {
+            // Never clean up by name on a replacement drive or unlink a
+            // replacement staging entry belonging to another operation.
+            self.check_namespace()?;
+            match Stamp::at(&tmp) {
+                Ok(now) if now.identity == staged => {
+                    remove_file_force(&tmp).map_err(io_err(&tmp))?
+                }
+                Ok(_) => return Err(DriveError::mismatch("staging entry replaced").with_path(&tmp)),
+                Err(err) if err.code() == DriveErrorCode::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
+        result
     }
 
     /// Bring `src` in as an object. `expect` refuses it (`EMISMATCH`, and no
@@ -210,9 +573,9 @@ impl ObjectStore {
         mode: PutMode,
         expect: Option<&Blake3>,
     ) -> Result<PutOutcome> {
-        let before = regular_file(src)?;
-        if before.len() > self.max_object_bytes {
-            return Err(too_big(src, before.len(), self.max_object_bytes));
+        let before = Stamp::at(src)?;
+        if before.bytes > self.max_object_bytes {
+            return Err(too_big(src, before.bytes, self.max_object_bytes));
         }
         match mode {
             PutMode::Copy => self.put_by_copy(src, expect),
@@ -233,16 +596,16 @@ impl ObjectStore {
     }
 
     /// Hash `src` where it is, then link it in. Hashing in place means an
-    /// object the drive already holds costs no link at all. The stat taken
-    /// before hashing is compared with the linked file's (`same_file`), and
-    /// where there is no inode to compare the linked name is hashed again, so
+    /// object the drive already holds costs no link at all. The handle stamp
+    /// before hashing is compared with the linked file's. Windows also
+    /// rehashes because timestamps can lag across directory entries, so
     /// a source swapped for another file in between is refused rather than
     /// published under a stale name. A write into the shared inode itself, in
     /// place and at any time, is what `verify` exists to find.
     fn put_by_link(
         &self,
         src: &Path,
-        before: &fs::Metadata,
+        before: &Stamp,
         expect: Option<&Blake3>,
     ) -> Result<LinkAttempt> {
         let (digest, bytes) = hash_file(src, self.max_object_bytes)?;
@@ -259,10 +622,7 @@ impl ObjectStore {
         if let Err(err) = fs::hard_link(src, &tmp) {
             return Ok(LinkAttempt::Refused(err));
         }
-        let unchanged = match fs::symlink_metadata(&tmp) {
-            Ok(after) => same_file(before, &after) && after.len() == bytes,
-            Err(_) => false,
-        };
+        let unchanged = Stamp::at(&tmp).is_ok_and(|after| &after == before && after.bytes == bytes);
         let unchanged = unchanged && (cfg!(unix) || self.hashes_to(&tmp, &digest));
         if !unchanged {
             let _ = remove_file_force(&tmp);
@@ -350,7 +710,7 @@ impl ObjectStore {
         expected_bytes: Option<u64>,
         staged: &Path,
     ) -> Result<PutOutcome> {
-        regular_file(staged)?;
+        check_entry(staged, false)?;
         let tmp = self.temp_path("admit");
         if fs::rename(staged, &tmp).is_err() {
             let copied = fs::copy(staged, &tmp);
@@ -415,49 +775,154 @@ impl ObjectStore {
     /// Re-hash a held object: `false` when its bytes no longer match its name.
     pub(crate) fn verify(&self, digest: &Blake3) -> Result<bool> {
         let path = self.object_path(digest);
+        if self.namespace.is_some() {
+            self.shard(path.parent().expect("object shard"))?;
+            let mut file = checked_file(&path)?;
+            let before = Stamp::of(&file, &path)?;
+            self.check_volume(before.identity, &path)?;
+            if before.bytes > self.max_object_bytes {
+                return Err(too_big(&path, before.bytes, self.max_object_bytes));
+            }
+            let actual = checked_stream(&mut file, &path, before.bytes, io::sink(), &path)?;
+            before.confirm(&file, &path)?;
+            self.check_namespace()?;
+            return Ok(before.readonly && actual == *digest);
+        }
         let (actual, _) = Blake3::of_file(&path).map_err(io_err(&path))?;
         Ok(actual == *digest)
     }
 
-    /// Every object on disk, in digest order. Files under `objects/` that are
-    /// not named like objects are not the drive's and are left alone.
-    pub(crate) fn list(&self) -> Result<Vec<(ObjectRef, PathBuf)>> {
+    /// Complete the managed inventory before any deletion. Unknown entries
+    /// could be a damaged publication, a pending migration or another format.
+    /// Legacy drives still leave unrelated names alone.
+    fn list(&self) -> Result<Vec<(ObjectRef, PathBuf)>> {
         let mut out = Vec::new();
+        let managed = self.namespace.is_some();
         let objects = &self.layout.objects;
-        let shards = match fs::read_dir(objects) {
-            Ok(shards) => shards,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(out),
-            Err(err) => return Err(DriveError::io(err, objects)),
-        };
-        for shard in shards {
-            let shard = shard.map_err(io_err(objects))?;
-            let shard_name = shard.file_name().to_string_lossy().into_owned();
+        check_entry(objects, true)?;
+        for entry in fs::read_dir(objects).map_err(io_err(objects))? {
+            let shard = entry.map_err(io_err(objects))?;
             let shard_path = shard.path();
-            if shard_name.len() != 2 || !shard_path.is_dir() {
+            let shard_name = shard.file_name().to_string_lossy().into_owned();
+            if shard_name.len() != 2
+                || !shard_name
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                if managed {
+                    return Err(DriveError::mismatch("unknown object shard").with_path(shard_path));
+                }
                 continue;
             }
-            let files = fs::read_dir(&shard_path).map_err(io_err(&shard_path))?;
-            for file in files {
-                let file = file.map_err(io_err(&shard_path))?;
-                let name = file.file_name().to_string_lossy().into_owned();
-                let Ok(digest) = name.parse::<Blake3>() else {
-                    continue;
-                };
+            let id = self.shard(&shard_path)?;
+            for entry in fs::read_dir(&shard_path).map_err(io_err(&shard_path))? {
+                let file = entry.map_err(io_err(&shard_path))?;
                 let path = file.path();
-                let Ok(meta) = fs::symlink_metadata(&path) else {
-                    continue;
+                let name = file.file_name().to_string_lossy().into_owned();
+                let digest = match name.parse::<Blake3>() {
+                    Ok(digest) if name.starts_with(&shard_name) => digest,
+                    _ if !managed => continue,
+                    _ => {
+                        return Err(
+                            DriveError::mismatch("unknown or misplaced object").with_path(path)
+                        )
+                    }
                 };
-                if name.starts_with(&shard_name) && meta.is_file() {
-                    let object = ObjectRef {
+                let meta = check_entry(&path, false)?;
+                out.push((
+                    ObjectRef {
                         blake3: digest,
                         bytes: meta.len(),
-                    };
-                    out.push((object, path));
-                }
+                    },
+                    path,
+                ));
+            }
+            if id != self.shard(&shard_path)? {
+                return Err(
+                    DriveError::mismatch("object shard replaced during scan").with_path(shard_path)
+                );
             }
         }
         out.sort_by_key(|a| a.0.blake3);
         Ok(out)
+    }
+
+    /// Hold the namespace and object publication barrier while proving
+    /// every retained and unretained payload. A broken retained object
+    /// invalidates the entire plan, even if another entry has a single link.
+    pub(crate) fn gc_managed(
+        &self,
+        retain: &BTreeMap<Blake3, u64>,
+        dry_run: bool,
+        check_owner: impl Fn() -> Result<()>,
+    ) -> Result<GcReport> {
+        let _gate = self.publish_gate.lock();
+        self.check_namespace()?;
+        check_owner()?;
+        let inventory = self.list()?;
+        let mut report = GcReport {
+            dry_run,
+            ..GcReport::default()
+        };
+        let mut candidates = Vec::new();
+        let mut verified = 0;
+        for (object, path) in &inventory {
+            let parent = path.parent().expect("object shard");
+            let shard = self.shard(parent)?;
+            let mut file = checked_file(path)?;
+            let stamp = self.verify_handle(&mut file, path, &object.blake3, object.bytes)?;
+            if let Some(expected) = retain.get(&object.blake3) {
+                if object.bytes != *expected {
+                    return Err(
+                        DriveError::mismatch("retained object size changed").with_path(path)
+                    );
+                }
+                verified += 1;
+                report.retained += 1;
+            } else if !single_link(&file).map_err(io_err(path))? {
+                report.retained += 1;
+            } else {
+                candidates.push((*object, path, shard, stamp));
+            }
+        }
+        if verified != retain.len() {
+            return Err(DriveError::mismatch("missing retained object"));
+        }
+        self.check_namespace()?;
+        if inventory != self.list()? {
+            return Err(DriveError::mismatch("inventory changed during collection"));
+        }
+        check_owner()?;
+        let mut changed = BTreeSet::new();
+        for (object, path, shard, stamp) in candidates {
+            self.check_namespace()?;
+            let parent = path.parent().expect("object shard");
+            if self.shard(parent)? != shard {
+                return Err(
+                    DriveError::mismatch("object shard replaced before collection")
+                        .with_path(parent),
+                );
+            }
+            let file = collection_handle(path, dry_run)?;
+            stamp.confirm(&file, path)?;
+            if !single_link(&file).map_err(io_err(path))? {
+                report.retained += 1;
+                continue;
+            }
+            if !dry_run {
+                remove_single(&file, path, shard)?;
+                changed.insert(parent.to_owned());
+            }
+            report.bytes_freed = report
+                .bytes_freed
+                .checked_add(object.bytes)
+                .ok_or_else(|| DriveError::invalid("object byte count overflow"))?;
+            report.removed.push(object);
+        }
+        for shard in changed {
+            sync_directory(&shard)?;
+        }
+        Ok(report)
     }
 
     /// Remove every object `retained` does not name. A dry run removes
@@ -465,6 +930,7 @@ impl ObjectStore {
     /// again, which repairs an attribute a Windows unlink of a sibling link
     /// cleared.
     pub(crate) fn gc(&self, retained: &BTreeSet<Blake3>, dry_run: bool) -> Result<GcReport> {
+        let _gate = self.publish_gate.lock();
         let mut report = GcReport {
             dry_run,
             ..GcReport::default()
@@ -472,7 +938,9 @@ impl ObjectStore {
         for (object, path) in self.list()? {
             if retained.contains(&object.blake3) {
                 report.retained += 1;
-                let _ = set_readonly(&path);
+                if !dry_run {
+                    let _ = set_readonly(&path);
+                }
                 continue;
             }
             if !dry_run {
@@ -602,7 +1070,7 @@ mod tests {
         assert_eq!(err.code(), DriveErrorCode::Invalid);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn another_file_of_the_same_length_and_time_is_not_the_same_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -613,15 +1081,16 @@ mod tests {
         file.set_modified(time).unwrap();
         drop(file);
 
-        let a = fs::symlink_metadata(&one).unwrap();
-        let b = fs::symlink_metadata(&two).unwrap();
-        assert_eq!(a.len(), b.len());
-        assert_eq!(a.modified().unwrap(), b.modified().unwrap());
-        assert!(
-            !same_file(&a, &b),
-            "a swapped-in file must not pass for the hashed one"
+        let a = Stamp::at(&one).unwrap();
+        let b = Stamp::at(&two).unwrap();
+        assert_eq!(a.bytes, b.bytes);
+        assert_eq!(
+            fs::metadata(&one).unwrap().modified().unwrap(),
+            fs::metadata(&two).unwrap().modified().unwrap()
         );
-        assert!(same_file(&a, &fs::symlink_metadata(&one).unwrap()));
+        assert_ne!(a.identity, b.identity);
+        assert_eq!(a, Stamp::at(&one).unwrap());
+        assert!(a.confirm(&File::open(&one).unwrap(), &two).is_err());
     }
 
     #[test]
@@ -706,5 +1175,28 @@ mod tests {
         assert_eq!((copied, existed), (1, 7), "{hows:?}");
         assert_eq!(store.list().unwrap().len(), 1);
         assert!(staging_is_empty(&store));
+    }
+
+    #[test]
+    fn a_replacement_between_inventory_and_unlink_is_not_the_candidate() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("store");
+        let drive = crate::Drive::create(&root, crate::DriveOptions::new("gc-race")).unwrap();
+        let object = drive.put_bytes(b"original").unwrap().object;
+        let path = drive.object_path(&object.blake3).unwrap();
+        let moved = dir.path().join("old");
+        let checks = std::cell::Cell::new(0);
+        let collected = drive.store.gc_managed(&BTreeMap::new(), false, || {
+            checks.set(checks.get() + 1);
+            if checks.get() == 2 {
+                fs::rename(&path, &moved).unwrap();
+                fs::write(&path, b"original").unwrap();
+                set_readonly(&path).unwrap();
+            }
+            Ok(())
+        });
+        assert_eq!(collected.unwrap_err().code(), DriveErrorCode::Mismatch);
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        assert_eq!(fs::read(moved).unwrap(), b"original");
     }
 }

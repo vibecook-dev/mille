@@ -227,6 +227,22 @@ impl DriveDoc {
         out
     }
 
+    /// Never turn a value with an unexpected type into a missing GC root.
+    pub(crate) fn collection_state(&self) -> Result<DocState> {
+        let state = self.state();
+        for (map, len) in [
+            (VERSIONS, state.versions.len()),
+            (CURRENT, state.current.len()),
+            (KEPT, state.kept.len()),
+            (ATTACHMENTS, state.attachments.len()),
+        ] {
+            if self.doc.get_map(map).len() != len {
+                return Err(DriveError::format("unexpected managed document value"));
+            }
+        }
+        Ok(state)
+    }
+
     /// Every map, as plain values.
     pub(crate) fn state(&self) -> DocState {
         DocState {

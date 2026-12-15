@@ -154,3 +154,60 @@ damaged-copy fault, and a landing folder of a peer's own).
 - An update log with compaction (every change saves the full snapshot).
 - mille-truffle's transport (M-D3) — VibeField implements the transport over
   its own node.
+
+## Managed object repositories
+
+An owner with its own lifecycle can select `Drive::create` or
+`Drive::open_existing`. In `@vibecook/mille/drive`, pass `openMode: 'create'`
+or `openMode: 'existing'` to `Drive.open`. Omission retains the original
+open-or-create behavior, staging sweep and device update.
+
+Use an absolute path under an existing, trusted parent. Creation requires a
+fresh directory name and writes the initial document. Attachment requires
+the original device string, a readable document, the exact supported format,
+all internal folders and the existing lock. It leaves staging alone. A
+missing or incomplete drive is an owner recovery decision. Neither mode
+accepts custom staging. The owner must keep the volume and root identity
+fenced, limit other writers and handle abandoned temporary names.
+
+```ts
+const drive = Drive.open({ root, device, openMode: 'existing', hold: { current: false } });
+try {
+  const { object } = await drive.putVerifiedFile(privateStage, expectedHash, expectedBytes);
+  const verified = await drive.verifiedObjectPath(object.blake3, object.bytes);
+  if (verified === null) throw new Error('missing payload');
+  // Pin before releasing the repository operation. Never modify a view.
+  await link(verified, privateReleaseLink);
+} finally {
+  drive.dispose();
+}
+```
+
+The digest and length describe the exact bytes stored, including any encoding
+applied by the owner. Lookup hashes the file, checks length and read-only
+state, and distinguishes corruption from a miss. Use lookup first when the
+digest is known to skip staging a duplicate. A verified put copies from a
+regular source into private staging, checks optional expectations and content,
+then admits a detached object without overwriting an existing one. Files are
+flushed, and Unix also synchronizes changed directories. The drive needs
+hard-link support for exclusive admission. A verified path is a point-in-time
+check. The host owns lifetime, authorization, immutable views and any
+verification at the serving boundary.
+
+For a local, object-only repository, `gcUnlinked(true)` previews objects
+having exactly one link. `gcUnlinked(false)` rechecks the counts and removes
+eligible objects. This operation refuses legacy drives and nonempty documents.
+Only use this policy when **every** live, pending, backup or draining reference
+has a hard link, and serialize collection against all other activity. Do not
+use ordinary catalog GC for external references. Never reconstruct links by
+copying when restoring this kind of repository. Reported bytes are payload
+lengths, not measured changes in available disk space.
+
+Managed collection checks the full inventory before removing files, including
+the contents of linked objects. An unknown shard or filename, a staging file,
+a changed directory, or a missing retained payload stops collection. Resolve
+interrupted work with the owning application before retrying. Managed drives
+on Linux require mount IDs from `statx` to detect nested bind mounts. Windows
+collection requires handle-based deletion with `FileDispositionInfoEx`. An I/O
+failure during deletion may leave a partially completed sweep. Recheck the
+drive and run a fresh preview before retrying.

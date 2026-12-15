@@ -59,6 +59,9 @@ export interface NativeDrive {
   has(blake3: string): boolean;
   objectPath(blake3: string): string | null;
   putFile(src: string, options?: NativePutOptions): Promise<string>;
+  putVerifiedFile(src: string, expect?: string, bytes?: number): Promise<string>;
+  verifiedObjectPath(blake3: string, bytes: number): Promise<string | null>;
+  gcUnlinked(dryRun: boolean): Promise<string>;
   putBytes(data: Buffer): Promise<string>;
   verify(blake3: string): Promise<boolean>;
   gc(dryRun?: boolean, keepJson?: string): Promise<string>;
@@ -229,8 +232,19 @@ export class Drive {
           '(--no-default-features); check isNativeDriveAvailable() first',
       );
     }
+    // An older binary silently ignores extra options and could otherwise
+    // provision a new root when handed a missing managed drive.
+    if (options.openMode !== undefined) {
+      if (options.openMode !== 'create' && options.openMode !== 'existing') {
+        throw new DriveError('EINVAL', 'openMode must be create or existing');
+      }
+      if (typeof Ctor.prototype?.putVerifiedFile !== 'function') {
+        throw new DriveError('EUNSUPPORTED', 'the loaded native binary lacks managed drives');
+      }
+    }
     const native: Record<string, unknown> = defined({
       root: options.root,
+      openMode: options.openMode,
       device: options.device,
       label: options.label,
       holdCurrent: options.hold?.current,
@@ -277,6 +291,27 @@ export class Drive {
     const native = defined({ mode: options.mode, expect: options.expect });
     const json = await this.#call(() => this.#native.putFile(path, native));
     return JSON.parse(json) as PutOutcome;
+  }
+
+  /** Always detach the source and check any existing object before reuse. */
+  async putVerifiedFile(path: string, expect?: Blake3Hex, bytes?: number): Promise<PutOutcome> {
+    const json = await this.#call(() => this.#native.putVerifiedFile(path, expect, bytes));
+    return JSON.parse(json) as PutOutcome;
+  }
+
+  /** Check length and digest. Null means a miss. Pin this object across use. */
+  verifiedObjectPath(blake3: Blake3Hex, bytes: number): Promise<string | null> {
+    return this.#call(() => this.#native.verifiedObjectPath(blake3, bytes));
+  }
+
+  /**
+   * Only for managed drives without document references. The host must
+   * retain one hard link per live object and exclude concurrent writers.
+   */
+  async gcUnlinked(dryRun: boolean): Promise<GcReport> {
+    if (typeof dryRun !== 'boolean') throw new DriveError('EINVAL', 'dryRun must be a boolean');
+    const json = await this.#call(() => this.#native.gcUnlinked(dryRun));
+    return JSON.parse(json) as GcReport;
   }
 
   async putBytes(data: Uint8Array): Promise<PutOutcome> {

@@ -20,6 +20,8 @@ use napi::bindgen_prelude::Buffer;
 pub struct DriveOptionsJs {
     /// The drive's folder; created when missing.
     pub root: String,
+    /// Absent for legacy open-or-create, else create or existing.
+    pub open_mode: Option<String>,
     pub device: String,
     pub label: Option<String>,
     pub hold_current: Option<bool>,
